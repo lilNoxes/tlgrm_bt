@@ -2,7 +2,7 @@ import logging
 from datetime import datetime
 from pathlib import Path
 from typing import AsyncGenerator, Dict, List, Optional, Any, Tuple
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from bot.config import config
 from bot.database.models import Base, CourseTariff, Order, User
@@ -261,18 +261,26 @@ async def mark_order_as_paid(
     telegram_payment_charge_id: Optional[str] = None,
     provider_payment_charge_id: Optional[str] = None
 ) -> Optional[Order]:
-    """Отметить заказ как оплаченный."""
+    """Атомарно захватить pending-заказ для однократной выдачи доступа."""
     async with AsyncSessionLocal() as session:
-        result = await session.execute(select(Order).where(Order.id == order_id))
-        order = result.scalar_one_or_none()
-        if order:
-            order.status = "paid"
-            order.telegram_payment_charge_id = telegram_payment_charge_id
-            order.provider_payment_charge_id = provider_payment_charge_id
-            order.paid_at = datetime.utcnow()
-            await session.commit()
-            await session.refresh(order)
-        return order
+        result = await session.execute(
+            update(Order)
+            .where(Order.id == order_id, Order.status == "pending")
+            .values(
+                status="paid",
+                telegram_payment_charge_id=telegram_payment_charge_id,
+                provider_payment_charge_id=provider_payment_charge_id,
+                paid_at=datetime.utcnow(),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount != 1:
+            await session.rollback()
+            return None
+
+        await session.commit()
+        refreshed = await session.execute(select(Order).where(Order.id == order_id))
+        return refreshed.scalar_one_or_none()
 
 
 async def user_has_paid_order(user_id: int) -> bool:

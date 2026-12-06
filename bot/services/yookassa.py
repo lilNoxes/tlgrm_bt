@@ -44,7 +44,7 @@ async def create_yookassa_payment(
     else:
         normalized_phone = f"+{clean_digits}" if clean_digits else "+79990000000"
 
-    payload_with_receipt = {
+    payload = {
         "amount": {
             "value": f"{amount_rub:.2f}",
             "currency": "RUB"
@@ -58,7 +58,9 @@ async def create_yookassa_payment(
         "metadata": {
             "order_id": str(order_id)
         },
-        "receipt": {
+    }
+    if config.YOOKASSA_RECEIPT_REQUIRED:
+        payload["receipt"] = {
             "customer": {
                 "email": user_email,
                 "phone": normalized_phone
@@ -75,51 +77,19 @@ async def create_yookassa_payment(
                 }
             ]
         }
-    }
-
-    payload_without_receipt = {
-        "amount": {
-            "value": f"{amount_rub:.2f}",
-            "currency": "RUB"
-        },
-        "confirmation": {
-            "type": "redirect",
-            "return_url": return_url
-        },
-        "capture": True,
-        "description": description[:128],
-        "metadata": {
-            "order_id": str(order_id)
-        }
-    }
 
     try:
         timeout = aiohttp.ClientTimeout(total=20)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            # 1. Сначала пробуем создать платеж с фискальным чеком (54-ФЗ)
-            async with session.post(YOOKASSA_API_URL, auth=auth, headers=headers, json=payload_with_receipt) as resp:
+            # Чек отключается только явной настройкой, а не после ошибки провайдера.
+            async with session.post(YOOKASSA_API_URL, auth=auth, headers=headers, json=payload) as resp:
                 resp_text = await resp.text()
                 if resp.status in (200, 201):
                     data = json.loads(resp_text)
                     logger.info("Платёж ЮKassa успешно создан: id=%s (с чеком)", data.get("id"))
                     return data
 
-                # Если ошибка связана с тем, что в магазине выключена касса ЮKassa (чек не требуется)
-                logger.warning(
-                    "ЮKassa вернула статус %s при попытке передать чек: %s. Пробуем запрос без чека...",
-                    resp.status, resp_text
-                )
-
-            # 2. Повторяем без блока receipt (для магазинов без онлайн-кассы ЮKassa)
-            headers["Idempotence-Key"] = str(uuid.uuid4())
-            async with session.post(YOOKASSA_API_URL, auth=auth, headers=headers, json=payload_without_receipt) as resp2:
-                resp_text2 = await resp2.text()
-                if resp2.status in (200, 201):
-                    data = json.loads(resp_text2)
-                    logger.info("Платёж ЮKassa успешно создан: id=%s (без чека)", data.get("id"))
-                    return data
-
-                logger.error("Ошибка при создании платежа в ЮKassa: HTTP %s: %s", resp2.status, resp_text2)
+                logger.error("ЮKassa отклонила платёж с фискальным чеком: HTTP %s: %s", resp.status, resp_text)
                 return None
 
     except Exception as e:

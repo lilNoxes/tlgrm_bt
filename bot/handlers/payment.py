@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from decimal import Decimal, InvalidOperation
 from typing import Optional
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
@@ -9,7 +10,6 @@ from bot.config import config
 from bot.database.models import Order, User
 from bot.database.db import (
     create_order,
-    get_active_tariffs,
     get_main_course_tariff,
     get_order_by_id,
     get_tariff_by_code,
@@ -33,6 +33,48 @@ from bot.services.yookassa import create_yookassa_payment, get_yookassa_payment
 
 logger = logging.getLogger(__name__)
 router = Router()
+
+
+def parse_order_payload(payload: str) -> Optional[int]:
+    """Разобрать только payload строго заданного вида order:<positive integer>."""
+    parts = payload.split(":")
+    if len(parts) != 2 or parts[0] != "order" or not parts[1].isdigit():
+        return None
+    order_id = int(parts[1])
+    return order_id if order_id > 0 else None
+
+
+def telegram_payment_matches_order(
+    order: Order, owner_telegram_id: Optional[int], payer_telegram_id: int,
+    total_amount: int, currency: str
+) -> bool:
+    """Проверить владельца заказа, статус, валюту и сумму Telegram Payments."""
+    return (
+        order.status == "pending"
+        and owner_telegram_id == payer_telegram_id
+        and currency == "RUB"
+        and total_amount == order.amount * 100
+    )
+
+
+def yookassa_payment_matches_order(payment_data: dict, order: Order, payment_id: str) -> bool:
+    """Сопоставить успешный платеж ЮKassa с сохранённым заказом."""
+    amount = payment_data.get("amount") or {}
+    metadata = payment_data.get("metadata") or {}
+    try:
+        amount_matches = Decimal(str(amount.get("value"))) == Decimal(order.amount)
+    except (InvalidOperation, TypeError, ValueError):
+        amount_matches = False
+
+    return (
+        order.status == "pending"
+        and payment_data.get("id") == payment_id
+        and payment_data.get("status") == "succeeded"
+        and payment_data.get("paid") is True
+        and str(metadata.get("order_id")) == str(order.id)
+        and amount.get("currency") == "RUB"
+        and amount_matches
+    )
 
 
 def get_support_payment_note() -> str:
@@ -104,7 +146,11 @@ async def callback_show_tariffs(callback: CallbackQuery):
 
 @router.message(Command("test_pay", "test"))
 async def cmd_test_pay(message: Message, bot: Bot):
-    """Секретная команда для запуска тестовой оплаты на 1 рубль."""
+    """Запустить тестовую оплату на 1 рубль только для администратора."""
+    if message.from_user.id not in config.admin_id_list:
+        await message.answer("⛔️ Эта команда доступна только администратору.")
+        return
+
     user = await get_user_by_tg_id(message.from_user.id)
     if not user or not (user.phone and user.email):
         await message.answer(
@@ -116,15 +162,11 @@ async def cmd_test_pay(message: Message, bot: Bot):
         return
 
     test_tariff = await get_tariff_by_code("test_1rub")
-    if not test_tariff:
-        tariffs = await get_active_tariffs()
-        test_tariff = next((t for t in tariffs if t.price_rub == 1), None)
-
-    if not test_tariff:
+    if not test_tariff or not test_tariff.is_active or test_tariff.price_rub != 1:
         await message.answer("❌ Тестовый тариф на 1 рубль не найден в базе данных.")
         return
 
-    await send_tariff_invoice(bot=bot, chat_id=message.chat.id, user=user, tariff=test_tariff)
+    await send_tariff_invoice(bot=bot, chat_id=user.telegram_id, user=user, tariff=test_tariff)
 
 
 @router.callback_query(F.data.startswith("view_tariff:"))
@@ -141,7 +183,6 @@ async def view_tariff_detail(callback: CallbackQuery):
         await callback.message.answer("Тариф не найден или более не активен.")
         return
 
-    formatted_price = f"{tariff.price_rub:,}".replace(",", " ")
     sup_note = get_support_payment_note()
 
     if tariff.code == "test_1rub":
@@ -183,8 +224,12 @@ async def buy_tariff(callback: CallbackQuery, bot: Bot):
         return
 
     tariff = await get_tariff_by_id(tariff_id)
-    if not tariff:
+    if not tariff or not tariff.is_active:
         await callback.message.answer("Тариф не найден.")
+        return
+
+    if tariff.code == "test_1rub" and callback.from_user.id not in config.admin_id_list:
+        await callback.answer("⛔️ Этот тариф доступен только администратору.", show_alert=True)
         return
 
     # Защита от случайной повторной оплаты курса
@@ -206,7 +251,7 @@ async def buy_tariff(callback: CallbackQuery, bot: Bot):
         )
         return
 
-    await send_tariff_invoice(bot=bot, chat_id=callback.message.chat.id, user=user, tariff=tariff)
+    await send_tariff_invoice(bot=bot, chat_id=user.telegram_id, user=user, tariff=tariff)
 
 
 async def send_tariff_invoice(bot: Bot, chat_id: int, user: User, tariff):
@@ -306,7 +351,6 @@ async def send_tariff_invoice(bot: Bot, chat_id: int, user: User, tariff):
                 bot=bot,
                 order_id=order.id,
                 payment_id=payment_id,
-                chat_id=chat_id,
                 user_id=user.id
             )
         )
@@ -403,8 +447,17 @@ async def callback_check_payment(callback: CallbackQuery, bot: Bot):
         await callback.answer("Заказ не найден.", show_alert=True)
         return
 
+    user = await get_user_by_id(order.user_id)
+    if not user or user.telegram_id != callback.from_user.id:
+        logger.warning("Пользователь %s попытался проверить чужой заказ %s", callback.from_user.id, order_id)
+        await callback.answer("Этот заказ не найден среди ваших оплат.", show_alert=True)
+        return
+
     if order.status == "paid":
         await callback.answer("✅ Этот заказ уже успешно оплачен! Доступ открыт.", show_alert=True)
+        return
+    if order.status != "pending":
+        await callback.answer("Этот заказ больше не ожидает оплаты. Создайте новый заказ из меню.", show_alert=True)
         return
 
     if not order.provider_payment_charge_id:
@@ -417,17 +470,23 @@ async def callback_check_payment(callback: CallbackQuery, bot: Bot):
         return
 
     status = payment_data.get("status")
-    if status == "succeeded":
+    if yookassa_payment_matches_order(payment_data, order, order.provider_payment_charge_id):
         await callback.answer("🎉 Оплата подтверждена!")
-        user = await get_user_by_id(order.user_id)
-        if user:
-            await grant_successful_access(
-                bot=bot,
-                user=user,
-                order=order,
-                provider_charge_id=order.provider_payment_charge_id,
-                chat_id=callback.message.chat.id
-            )
+        await grant_successful_access(
+            bot=bot,
+            user=user,
+            order=order,
+            provider_charge_id=order.provider_payment_charge_id,
+        )
+    elif payment_data.get("status") == "succeeded":
+        logger.error("Параметры платежа ЮKassa не совпали с заказом %s", order_id)
+        await notify_invalid_successful_payment(
+            bot, order_id, user.telegram_id, "Параметры платежа ЮKassa не совпали", "ЮKassa"
+        )
+        await callback.answer(
+            "Платёж найден, но его данные не совпали с заказом. Доступ пока не активирован; обратитесь в поддержку.",
+            show_alert=True
+        )
     elif status in ("pending", "waiting_for_capture"):
         await callback.answer(
             "⏳ Оплата ещё не поступила.\nЕсли вы только что оплатили заказ, подождите 10-15 секунд и нажмите кнопку снова.",
@@ -442,13 +501,13 @@ async def callback_check_payment(callback: CallbackQuery, bot: Bot):
         await callback.answer(f"Статус платежа: {status}. Ожидаем подтверждения от банка.", show_alert=True)
 
 
-async def poll_yookassa_payment(bot: Bot, order_id: int, payment_id: str, chat_id: int, user_id: int):
+async def poll_yookassa_payment(bot: Bot, order_id: int, payment_id: str, user_id: int):
     """Фоновый периодический опрос ЮKassa на случай, если ученик не нажал кнопку."""
     for _ in range(35):  # 35 проверок по 15 секунд = около 8.5 минут
         await asyncio.sleep(15)
         try:
             order = await get_order_by_id(order_id)
-            if not order or order.status == "paid":
+            if not order or order.status != "pending":
                 return
 
             payment_data = await get_yookassa_payment(payment_id)
@@ -456,15 +515,22 @@ async def poll_yookassa_payment(bot: Bot, order_id: int, payment_id: str, chat_i
                 continue
 
             status = payment_data.get("status")
-            if status == "succeeded":
+            if yookassa_payment_matches_order(payment_data, order, payment_id):
                 user = await get_user_by_id(user_id)
-                if user:
+                if user and user.id == order.user_id:
                     await grant_successful_access(
                         bot=bot,
                         user=user,
                         order=order,
                         provider_charge_id=payment_id,
-                        chat_id=chat_id
+                    )
+                return
+            elif status == "succeeded":
+                logger.error("Параметры платежа ЮKassa не совпали с заказом %s", order_id)
+                user = await get_user_by_id(user_id)
+                if user and user.id == order.user_id:
+                    await notify_invalid_successful_payment(
+                        bot, order_id, user.telegram_id, "Параметры платежа ЮKassa не совпали", "ЮKassa"
                     )
                 return
             elif status == "canceled":
@@ -479,17 +545,22 @@ async def grant_successful_access(
     user: User,
     order: Order,
     provider_charge_id: str,
-    chat_id: Optional[int] = None
+    telegram_charge_id: Optional[str] = None,
 ):
     """Единая функция активации доступа после оплаты (и для ЮKassa API, и для BotFather)."""
-    target_chat_id = chat_id or user.telegram_id
+    # Всегда отправляем выдачу и ссылки владельцу в личный чат, а не в чат исходной кнопки.
+    target_chat_id = user.telegram_id
 
-    # Отмечаем заказ в БД как оплаченный
-    if order.status != "paid":
-        order = await mark_order_as_paid(
-            order_id=order.id,
-            provider_payment_charge_id=provider_charge_id
-        )
+    # Условный атомарный переход защищает от повторного grant при polling + callback/update.
+    order_id = order.id
+    order = await mark_order_as_paid(
+        order_id=order_id,
+        telegram_payment_charge_id=telegram_charge_id,
+        provider_payment_charge_id=provider_charge_id
+    )
+    if not order:
+        logger.info("Заказ %s уже обработан или не находится в pending", order_id)
+        return
 
     tariff = await get_tariff_by_id(order.tariff_id) if order else None
     tariff_title = tariff.title if tariff else "Курс"
@@ -573,7 +644,8 @@ async def process_pre_checkout_query(pre_checkout_query: PreCheckoutQuery, bot: 
     """Предварительная валидация перед проведением платежа (для BotFather Telegram Payments)."""
     payload = pre_checkout_query.invoice_payload
 
-    if not payload.startswith("order:"):
+    order_id = parse_order_payload(payload)
+    if order_id is None:
         await bot.answer_pre_checkout_query(
             pre_checkout_query.id,
             ok=False,
@@ -582,10 +654,9 @@ async def process_pre_checkout_query(pre_checkout_query: PreCheckoutQuery, bot: 
         return
 
     try:
-        order_id = int(payload.split(":")[1])
         order = await get_order_by_id(order_id)
-
-        if not order:
+        owner = await get_user_by_id(order.user_id) if order else None
+        if not order or not owner:
             await bot.answer_pre_checkout_query(
                 pre_checkout_query.id,
                 ok=False,
@@ -593,11 +664,17 @@ async def process_pre_checkout_query(pre_checkout_query: PreCheckoutQuery, bot: 
             )
             return
 
-        if order.status == "paid":
+        if not telegram_payment_matches_order(
+            order=order,
+            owner_telegram_id=owner.telegram_id,
+            payer_telegram_id=pre_checkout_query.from_user.id,
+            total_amount=pre_checkout_query.total_amount,
+            currency=pre_checkout_query.currency,
+        ):
             await bot.answer_pre_checkout_query(
                 pre_checkout_query.id,
                 ok=False,
-                error_message="Этот заказ уже был ранее успешно оплачен."
+                error_message="Заказ устарел или его данные не совпадают. Создайте новый заказ из меню бота."
             )
             return
 
@@ -612,31 +689,69 @@ async def process_pre_checkout_query(pre_checkout_query: PreCheckoutQuery, bot: 
         )
 
 
+async def notify_invalid_successful_payment(
+    bot: Bot, order_id: Optional[int], telegram_id: int, reason: str,
+    payment_provider: str = "Telegram Payments",
+) -> None:
+    """Сообщить администраторам о подтверждённом, но не сопоставленном платеже."""
+    logger.critical(
+        "Требует ручной проверки успешный платёж (%s): order_id=%s telegram_id=%s reason=%s",
+        payment_provider, order_id, telegram_id, reason
+    )
+    text = (
+        f"⚠️ Требуется ручная проверка платежа ({payment_provider}).\n"
+        f"Заказ: {order_id if order_id is not None else 'не определён'}\n"
+        f"Telegram ID плательщика: {telegram_id}\n"
+        f"Причина: {reason}"
+    )
+    for admin_id in config.admin_id_list:
+        try:
+            await bot.send_message(admin_id, text)
+        except Exception:
+            logger.exception("Не удалось оповестить администратора %s о платеже на проверке", admin_id)
+    try:
+        await bot.send_message(
+            telegram_id,
+            "Платёж поступил, но не удалось автоматически сопоставить его с заказом. "
+            "Доступ пока не активирован; администратор получил уведомление и проверит платёж."
+        )
+    except Exception:
+        logger.exception("Не удалось уведомить плательщика %s о ручной проверке", telegram_id)
+
+
 @router.message(F.successful_payment)
 async def process_successful_payment(message: Message, bot: Bot):
     """Обработка успешной оплаты через нативные платежи Telegram Payments."""
     payment: SuccessfulPayment = message.successful_payment
     payload = payment.invoice_payload
 
-    if not payload.startswith("order:"):
+    order_id = parse_order_payload(payload)
+    if order_id is None:
         logger.error("Получена оплата с неизвестным payload: %s", payload)
-        return
-
-    try:
-        order_id = int(payload.split(":")[1])
-    except (ValueError, IndexError):
+        await notify_invalid_successful_payment(bot, None, message.from_user.id, "Некорректный payload")
         return
 
     order = await get_order_by_id(order_id)
     if not order:
+        await notify_invalid_successful_payment(bot, order_id, message.from_user.id, "Заказ не найден")
         return
 
     user = await get_user_by_tg_id(message.from_user.id)
-    if not user:
+    if not user or user.id != order.user_id:
+        logger.error("Плательщик %s не является владельцем заказа %s", message.from_user.id, order_id)
+        await notify_invalid_successful_payment(bot, order_id, message.from_user.id, "Плательщик не владелец заказа")
+        return
+
+    if order.status != "pending":
+        logger.warning("Повторный successful_payment для заказа %s со статусом %s", order_id, order.status)
+        return
+    if payment.currency != "RUB" or payment.total_amount != order.amount * 100:
+        logger.error("Сумма/валюта Telegram Payments не совпала с заказом %s", order_id)
+        await notify_invalid_successful_payment(bot, order_id, message.from_user.id, "Сумма или валюта не совпала")
         return
 
     tg_charge_id = payment.telegram_payment_charge_id
-    provider_charge_id = payment.provider_payment_charge_id or tg_charge_id
+    provider_charge_id = payment.provider_payment_charge_id
 
     # Вызываем единую процедуру выдачи доступа
     await grant_successful_access(
@@ -644,5 +759,5 @@ async def process_successful_payment(message: Message, bot: Bot):
         user=user,
         order=order,
         provider_charge_id=provider_charge_id,
-        chat_id=message.chat.id
+        telegram_charge_id=tg_charge_id,
     )

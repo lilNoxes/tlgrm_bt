@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     PAYMENT_PROVIDER_TOKEN: str = ""
     YOOKASSA_SHOP_ID: str = ""
     YOOKASSA_SECRET_KEY: str = ""
+    YOOKASSA_RECEIPT_REQUIRED: bool = True
     ADMIN_IDS: str = ""
     CHANNEL_INVITE_LINK: str = "https://t.me/"
     CHANNEL_ID: str = ""
