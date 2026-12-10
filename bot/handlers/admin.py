@@ -1,3 +1,4 @@
+import html
 from datetime import datetime
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
@@ -8,6 +9,7 @@ from bot.database.db import (
     get_admin_stats,
     get_all_users_data,
     get_broadcast_recipients,
+    get_main_course_tariff,
     get_paid_students_data,
     get_unpaid_leads_data,
     find_user_by_query,
@@ -16,6 +18,8 @@ from bot.database.db import (
     revoke_user_access,
     get_active_tariffs,
     get_tariff_by_id,
+    update_tariff_description,
+    update_tariff_price,
     user_has_paid_order,
     get_user_by_tg_id,
 )
@@ -27,7 +31,7 @@ from bot.keyboards.inline import (
     get_user_manage_keyboard,
     get_tariffs_for_manual_grant_keyboard,
 )
-from bot.states import BroadcastStates, AdminUserManageStates
+from bot.states import AdminTariffStates, AdminUserManageStates, BroadcastStates
 from bot.utils.excel import (
     create_all_users_excel,
     create_full_report_excel,
@@ -61,12 +65,13 @@ def format_stats_message(stats: dict) -> str:
 
 
 @router.message(Command("admin"))
-async def cmd_admin(message: Message):
+async def cmd_admin(message: Message, state: FSMContext):
     """Панель администратора."""
     if not is_admin(message.from_user.id):
         await message.answer("⛔️ У вас нет прав доступа к панели администратора.")
         return
 
+    await state.clear()
     stats = await get_admin_stats()
     text = format_stats_message(stats)
     await message.answer(text, reply_markup=get_admin_panel_keyboard(), parse_mode="HTML")
@@ -231,6 +236,195 @@ async def back_to_admin_panel(callback: CallbackQuery, state: FSMContext):
     await callback.message.edit_text(text, reply_markup=get_admin_panel_keyboard(), parse_mode="HTML")
 
 
+# -------------------------------------------------------------
+# УПРАВЛЕНИЕ ЦЕНОЙ И ОПИСАНИЕМ ОСНОВНОГО КУРСА
+# -------------------------------------------------------------
+
+MIN_COURSE_PRICE_RUB = 1
+MAX_COURSE_PRICE_RUB = 1_000_000
+MIN_DESCRIPTION_LEN = 5
+MAX_DESCRIPTION_LEN = 1000
+
+
+def parse_positive_price_rub(raw_text: str) -> int | None:
+    """Разобрать целую стоимость курса в рублях из пользовательского ввода."""
+    cleaned = raw_text.strip().replace(" ", "").replace("\u00a0", "")
+    if not cleaned.isdigit():
+        return None
+    value = int(cleaned)
+    if value < MIN_COURSE_PRICE_RUB or value > MAX_COURSE_PRICE_RUB:
+        return None
+    return value
+
+
+async def _validate_admin_text_input(message: Message, state: FSMContext, prompt_label: str) -> str | None:
+    """Проверить права, наличие текста и отсутствие случайного нажатия кнопок меню."""
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        return None
+
+    if not message.text:
+        await message.answer(
+            f"⚠️ Пожалуйста, отправьте {prompt_label} обычным текстовым сообщением или нажмите «Отмена»:",
+            reply_markup=get_cancel_search_user_keyboard(),
+        )
+        return None
+
+    from bot.handlers.registration import MENU_COMMANDS_AND_BUTTONS
+
+    text = message.text.strip()
+    if text in MENU_COMMANDS_AND_BUTTONS:
+        await message.answer(
+            f"⚠️ Вы сейчас в режиме редактирования курса.\n"
+            f"Отправьте {prompt_label} или нажмите «Отмена / Назад в меню»:",
+            reply_markup=get_cancel_search_user_keyboard(),
+        )
+        return None
+    return text
+
+
+@router.message(AdminTariffStates.waiting_for_price, Command("cancel"))
+@router.message(AdminTariffStates.waiting_for_description, Command("cancel"))
+@router.message(AdminUserManageStates.waiting_for_user_query, Command("cancel"))
+async def cancel_admin_fsm(message: Message, state: FSMContext):
+    """Отмена текущего действия в админке командой /cancel."""
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        return
+    await state.clear()
+    stats = await get_admin_stats()
+    await message.answer(
+        "❌ Действие отменено.\n\n" + format_stats_message(stats),
+        reply_markup=get_admin_panel_keyboard(),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "admin_edit_price")
+async def start_edit_course_price(callback: CallbackQuery, state: FSMContext):
+    """Запросить у администратора новую стоимость основного курса."""
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔️ Доступ запрещен.", show_alert=True)
+        return
+
+    main_tariff = await get_main_course_tariff()
+    if not main_tariff:
+        await callback.answer("Основной тариф не найден в базе.", show_alert=True)
+        return
+
+    await callback.answer()
+    await state.set_state(AdminTariffStates.waiting_for_price)
+    await state.update_data(tariff_code=main_tariff.code)
+
+    max_price_str = f"{MAX_COURSE_PRICE_RUB:,}".replace(",", " ")
+    text = (
+        "💰 <b>Изменение стоимости курса</b>\n\n"
+        f"• <b>Тариф:</b> {html.escape(main_tariff.title)}\n"
+        f"• <b>Текущая цена:</b> <b>{main_tariff.price_rub} ₽</b>\n\n"
+        f"Отправьте новую цену целым числом в рублях (от {MIN_COURSE_PRICE_RUB} до {max_price_str}):\n"
+        "<i>Например: 2990</i>\n\n"
+        "Новые заказы и счета ЮKassa сразу начнут формироваться по новой цене."
+    )
+    await callback.message.answer(text, reply_markup=get_cancel_search_user_keyboard(), parse_mode="HTML")
+
+
+@router.message(AdminTariffStates.waiting_for_price, ~F.text.startswith("/"))
+async def process_edit_course_price(message: Message, state: FSMContext):
+    """Сохранить новую стоимость курса."""
+    text = await _validate_admin_text_input(message, state, "новую цену в рублях")
+    if text is None:
+        return
+
+    new_price = parse_positive_price_rub(text)
+    if new_price is None:
+        max_price_str = f"{MAX_COURSE_PRICE_RUB:,}".replace(",", " ")
+        await message.answer(
+            f"❌ Введите целое число от <b>{MIN_COURSE_PRICE_RUB}</b> до <b>{max_price_str}</b> ₽ без копеек и букв.\n"
+            "<i>Например: 2990</i>",
+            reply_markup=get_cancel_search_user_keyboard(),
+            parse_mode="HTML",
+        )
+        return
+
+    data = await state.get_data()
+    tariff_code = data.get("tariff_code", "autumn_channel")
+    updated = await update_tariff_price(tariff_code, new_price)
+    await state.clear()
+
+    if not updated:
+        await message.answer("❌ Не удалось найти тариф для обновления.", reply_markup=get_admin_panel_keyboard())
+        return
+
+    await message.answer(
+        "✅ <b>Стоимость курса обновлена!</b>\n\n"
+        f"• <b>Тариф:</b> {html.escape(updated.title)}\n"
+        f"• <b>Новая цена:</b> <b>{updated.price_rub} ₽</b>\n\n"
+        "<i>Изменения уже действуют на экране оплаты и при создании счетов в ЮKassa.</i>",
+        reply_markup=get_admin_panel_keyboard(),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "admin_edit_description")
+async def start_edit_course_description(callback: CallbackQuery, state: FSMContext):
+    """Запросить у администратора новое описание основного курса."""
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔️ Доступ запрещен.", show_alert=True)
+        return
+
+    main_tariff = await get_main_course_tariff()
+    if not main_tariff:
+        await callback.answer("Основной тариф не найден в базе.", show_alert=True)
+        return
+
+    await callback.answer()
+    await state.set_state(AdminTariffStates.waiting_for_description)
+    await state.update_data(tariff_code=main_tariff.code)
+
+    text = (
+        "📝 <b>Изменение описания курса</b>\n\n"
+        f"• <b>Тариф:</b> {html.escape(main_tariff.title)}\n"
+        f"• <b>Текущее описание:</b>\n<blockquote>{html.escape(main_tariff.description or '—')}</blockquote>\n\n"
+        f"Отправьте новый текст описания (от {MIN_DESCRIPTION_LEN} до {MAX_DESCRIPTION_LEN} символов).\n"
+        "<i>Сумму в тексте указывать необязательно — цена подставится автоматически строкой ниже и на кнопке оплаты.</i>"
+    )
+    await callback.message.answer(text, reply_markup=get_cancel_search_user_keyboard(), parse_mode="HTML")
+
+
+@router.message(AdminTariffStates.waiting_for_description, ~F.text.startswith("/"))
+async def process_edit_course_description(message: Message, state: FSMContext):
+    """Сохранить новое описание курса."""
+    text = await _validate_admin_text_input(message, state, "новый текст описания")
+    if text is None:
+        return
+
+    if len(text) < MIN_DESCRIPTION_LEN or len(text) > MAX_DESCRIPTION_LEN:
+        await message.answer(
+            f"❌ Длина описания должна быть от <b>{MIN_DESCRIPTION_LEN}</b> до <b>{MAX_DESCRIPTION_LEN}</b> символов "
+            f"(сейчас: {len(text)}).",
+            reply_markup=get_cancel_search_user_keyboard(),
+            parse_mode="HTML",
+        )
+        return
+
+    data = await state.get_data()
+    tariff_code = data.get("tariff_code", "autumn_channel")
+    updated = await update_tariff_description(tariff_code, text)
+    await state.clear()
+
+    if not updated:
+        await message.answer("❌ Не удалось найти тариф для обновления.", reply_markup=get_admin_panel_keyboard())
+        return
+
+    await message.answer(
+        "✅ <b>Описание курса обновлено!</b>\n\n"
+        f"<blockquote>{html.escape(updated.description)}</blockquote>\n"
+        f"💰 <b>Текущая стоимость:</b> {updated.price_rub} ₽",
+        reply_markup=get_admin_panel_keyboard(),
+        parse_mode="HTML",
+    )
+
+
 async def render_user_profile_card(user) -> tuple[str, bool]:
     """Формирование карточки ученика."""
     has_paid = await user_has_paid_order(user.id)
@@ -266,11 +460,18 @@ async def render_user_profile_card(user) -> tuple[str, bool]:
     return card_text, has_paid
 
 
-@router.message(AdminUserManageStates.waiting_for_user_query)
+@router.message(AdminUserManageStates.waiting_for_user_query, ~F.text.startswith("/"))
 async def process_search_user_query(message: Message, state: FSMContext):
     """Обработка ввода поискового запроса."""
     if not is_admin(message.from_user.id):
         await state.clear()
+        return
+
+    if not message.text:
+        await message.answer(
+            "⚠️ Введите ID, @username, телефон или имя ученика текстом:",
+            reply_markup=get_cancel_search_user_keyboard(),
+        )
         return
 
     query = message.text.strip()

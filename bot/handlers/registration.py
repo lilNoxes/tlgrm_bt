@@ -246,15 +246,9 @@ async def process_email(message: Message, state: FSMContext):
     await message.answer(success_text, reply_markup=get_main_menu_keyboard(is_registered=True), parse_mode="HTML")
 
     if main_tariff:
-        sup = config.formatted_support
-        sup_note = ""
-        if sup:
-            sup_note = (
-                f"\n\n💬 <i>Возникли вопросы по оплате, счёт для юрлица или вопросы по программе? "
-                f"Напишите нашему куратору {sup}, и мы с радостью поможем!</i>"
-            )
+        from bot.handlers.payment import format_tariff_offer_text
 
-        text = f"Стоимость осеннего канала {main_tariff.price_rub} руб , продолжительность 2 месяца   :{sup_note}"
+        text = format_tariff_offer_text(main_tariff)
         is_admin = message.from_user.id in config.admin_id_list
         test_tariff_id = None
         if is_admin:

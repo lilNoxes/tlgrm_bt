@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import logging
 from decimal import Decimal, InvalidOperation
@@ -88,17 +89,30 @@ def get_support_payment_note() -> str:
     return ""
 
 
+def format_tariff_offer_text(tariff) -> str:
+    """Сформировать карточку основного тарифа с актуальными описанием и ценой."""
+    sup_note = get_support_payment_note()
+    title = html.escape(tariff.title or "")
+    description = html.escape(tariff.description or "")
+    price_formatted = f"{tariff.price_rub:,}".replace(",", " ")
+    return (
+        f"🍁 <b>{title}</b>\n\n"
+        f"{description}\n\n"
+        f"💰 <b>Стоимость:</b> {price_formatted} ₽"
+        f"{sup_note}"
+    )
+
+
 @router.message(F.text.in_({"🎓 Оплатить обучение", "🎓 Выбрать тариф и оплатить", "🍁 Оплатить обучение"}))
 @router.message(Command("tariffs", "pay"))
 async def show_tariffs_list(message: Message):
-    """Показать экран оплаты осеннего канала без лишних промежуточных списков."""
+    """Показать экран оплаты основного курса без лишних промежуточных списков."""
     main_tariff = await get_main_course_tariff()
     if not main_tariff:
         await message.answer("В данный момент нет доступных для записи тарифов. Попробуйте позже.")
         return
 
-    sup_note = get_support_payment_note()
-    text = f"Стоимость осеннего канала {main_tariff.price_rub} руб , продолжительность 2 месяца   :{sup_note}"
+    text = format_tariff_offer_text(main_tariff)
 
     is_admin = message.from_user.id in config.admin_id_list
     test_tariff_id = None
@@ -125,8 +139,7 @@ async def callback_show_tariffs(callback: CallbackQuery):
         await callback.message.edit_text("В данный момент нет доступных для записи тарифов.")
         return
 
-    sup_note = get_support_payment_note()
-    text = f"Стоимость осеннего канала {main_tariff.price_rub} руб , продолжительность 2 месяца   :{sup_note}"
+    text = format_tariff_offer_text(main_tariff)
 
     is_admin = callback.from_user.id in config.admin_id_list
     test_tariff_id = None
@@ -183,17 +196,16 @@ async def view_tariff_detail(callback: CallbackQuery):
         await callback.message.answer("Тариф не найден или более не активен.")
         return
 
-    sup_note = get_support_payment_note()
-
     if tariff.code == "test_1rub":
+        sup_note = get_support_payment_note()
         text = (
-            f"🧪 <b>{tariff.title}</b>\n\n"
-            f"{tariff.description}\n\n"
+            f"🧪 <b>{html.escape(tariff.title or '')}</b>\n\n"
+            f"{html.escape(tariff.description or '')}\n\n"
             f"💰 <b>Стоимость:</b> 1 рубль"
             f"{sup_note}"
         )
     else:
-        text = f"Стоимость осеннего канала {tariff.price_rub} руб , продолжительность 2 месяца   :{sup_note}"
+        text = format_tariff_offer_text(tariff)
 
     await callback.message.edit_text(
         text,

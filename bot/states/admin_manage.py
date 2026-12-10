@@ -6,3 +6,9 @@ class AdminUserManageStates(StatesGroup):
     waiting_for_user_query = State()
     waiting_for_tariff_selection = State()
 
+
+class AdminTariffStates(StatesGroup):
+    """Состояния FSM для редактирования цены и описания основного тарифа."""
+    waiting_for_price = State()
+    waiting_for_description = State()
+

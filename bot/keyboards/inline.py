@@ -92,10 +92,14 @@ def get_cancel_email_keyboard() -> InlineKeyboardMarkup:
 
 
 def get_admin_panel_keyboard() -> InlineKeyboardMarkup:
-    """Кнопки панели администратора с возможностями выгрузки, рассылки и управления учениками."""
+    """Кнопки панели администратора с возможностями выгрузки, рассылки, настроек тарифа и управления учениками."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="📊 Обновить статистику", callback_data="admin_refresh_stats")],
+            [
+                InlineKeyboardButton(text="💰 Изменить цену", callback_data="admin_edit_price"),
+                InlineKeyboardButton(text="📝 Изменить описание", callback_data="admin_edit_description"),
+            ],
             [InlineKeyboardButton(text="🔍 Найти ученика / Управление доступом", callback_data="admin_search_user")],
             [InlineKeyboardButton(text="📢 Сделать рассылку по базе", callback_data="admin_start_broadcast")],
             [InlineKeyboardButton(text="📥 Полный отчёт (все вкладки в 1 файле)", callback_data="admin_export_full")],

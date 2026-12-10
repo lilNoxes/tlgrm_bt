@@ -74,7 +74,10 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
         yield session
 
 
-# Начальные тарифы курса (создаются автоматически, если таблица пуста)
+# Прежнее описание по умолчанию со встроенной ценой (для однократной очистки при миграции)
+LEGACY_AUTUMN_DESCRIPTION = "Стоимость осеннего канала 2399 руб , продолжительность 2 месяца"
+
+# Начальные тарифы курса (создаются автоматически, если отсутствуют в БД)
 DEFAULT_TARIFFS = [
     {
         "code": "test_1rub",
@@ -86,7 +89,7 @@ DEFAULT_TARIFFS = [
     {
         "code": "autumn_channel",
         "title": "🍁 Осенний канал (2 месяца)",
-        "description": "Стоимость осеннего канала 2399 руб , продолжительность 2 месяца",
+        "description": "Осенний канал, продолжительность 2 месяца",
         "price_rub": 2399,
         "is_active": True
     }
@@ -94,7 +97,7 @@ DEFAULT_TARIFFS = [
 
 
 async def init_db() -> None:
-    """Инициализация таблиц БД и добавление базовых тарифов."""
+    """Инициализация таблиц БД и добавление базовых тарифов без перезатирания правки админа."""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
@@ -107,17 +110,20 @@ async def init_db() -> None:
             if existing_tariff.code not in active_codes:
                 existing_tariff.is_active = False
 
-        # Синхронизируем тарифы: добавляем новые или обновляем существующие цены и описания
+        # Создаём отсутствующие тарифы; сохранённые админом цену и описание не перезаписываем
         for t_data in DEFAULT_TARIFFS:
             result = await session.execute(
                 select(CourseTariff).where(CourseTariff.code == t_data["code"])
             )
             tariff = result.scalar_one_or_none()
             if tariff:
-                tariff.title = t_data["title"]
-                tariff.description = t_data["description"]
-                tariff.price_rub = t_data["price_rub"]
                 tariff.is_active = t_data.get("is_active", True)
+                if t_data["code"] == "test_1rub":
+                    tariff.title = t_data["title"]
+                    tariff.description = t_data["description"]
+                    tariff.price_rub = t_data["price_rub"]
+                elif t_data["code"] == "autumn_channel" and tariff.description == LEGACY_AUTUMN_DESCRIPTION:
+                    tariff.description = t_data["description"]
             else:
                 session.add(CourseTariff(**t_data))
         await session.commit()
@@ -214,6 +220,41 @@ async def get_main_course_tariff() -> Optional[CourseTariff]:
             select(CourseTariff).where(CourseTariff.code != "test_1rub", CourseTariff.is_active == True).order_by(CourseTariff.price_rub.desc())
         )
         return result.scalars().first()
+
+
+async def _update_tariff_fields(tariff_code: str, **fields) -> Optional[CourseTariff]:
+    """Обновить заданные поля тарифа по его символьному коду."""
+    async with AsyncSessionLocal() as session:
+        result = await session.execute(
+            select(CourseTariff).where(CourseTariff.code == tariff_code)
+        )
+        tariff = result.scalar_one_or_none()
+        if not tariff:
+            return None
+        for key, value in fields.items():
+            setattr(tariff, key, value)
+        await session.commit()
+        await session.refresh(tariff)
+        return tariff
+
+
+async def update_tariff_price(tariff_code: str, new_price_rub: int) -> Optional[CourseTariff]:
+    """Обновить стоимость тарифа в рублях (кроме тестового тарифа)."""
+    if tariff_code == "test_1rub":
+        raise ValueError("Нельзя изменять цену тестового тарифа.")
+    if new_price_rub <= 0:
+        raise ValueError("Стоимость тарифа должна быть положительным числом.")
+    return await _update_tariff_fields(tariff_code, price_rub=new_price_rub)
+
+
+async def update_tariff_description(tariff_code: str, new_description: str) -> Optional[CourseTariff]:
+    """Обновить текстовое описание тарифа (кроме тестового тарифа)."""
+    if tariff_code == "test_1rub":
+        raise ValueError("Нельзя изменять описание тестового тарифа.")
+    cleaned = new_description.strip()
+    if not cleaned:
+        raise ValueError("Описание тарифа не может быть пустым.")
+    return await _update_tariff_fields(tariff_code, description=cleaned)
 
 
 
