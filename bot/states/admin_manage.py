@@ -8,7 +8,8 @@ class AdminUserManageStates(StatesGroup):
 
 
 class AdminTariffStates(StatesGroup):
-    """Состояния FSM для редактирования цены и описания основного тарифа."""
+    """Состояния FSM для редактирования названия, цены и описания основного тарифа."""
+    waiting_for_title = State()
     waiting_for_price = State()
     waiting_for_description = State()
 

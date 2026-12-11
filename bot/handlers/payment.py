@@ -96,7 +96,7 @@ def format_tariff_offer_text(tariff) -> str:
     description = html.escape(tariff.description or "")
     price_formatted = f"{tariff.price_rub:,}".replace(",", " ")
     return (
-        f"🍁 <b>{title}</b>\n\n"
+        f"<b>{title}</b>\n\n"
         f"{description}\n\n"
         f"💰 <b>Стоимость:</b> {price_formatted} ₽"
         f"{sup_note}"
@@ -257,7 +257,7 @@ async def buy_tariff(callback: CallbackQuery, bot: Bot):
         )
         await callback.message.answer(
             "⚠️ <b>Внимание: вы уже являетесь участником курса!</b>\n\n"
-            f"У вас уже активирован оплаченный доступ. Вы действительно хотите оформить покупку по тарифу «{tariff.title}» повторно?",
+            f"У вас уже активирован оплаченный доступ. Вы действительно хотите оформить покупку по тарифу «{html.escape(tariff.title)}» повторно?",
             reply_markup=confirm_keyboard,
             parse_mode="HTML"
         )
@@ -328,7 +328,7 @@ async def send_tariff_invoice(bot: Bot, chat_id: int, user: User, tariff):
 
         msg_text = (
             "💳 <b>Счет на оплату обучения сформирован!</b>\n\n"
-            f"🍁 <b>Тариф:</b> {tariff.title}\n"
+            f"<b>Тариф:</b> {html.escape(tariff.title)}\n"
             f"💰 <b>Сумма к оплате:</b> <b>{tariff.price_rub} ₽</b>\n"
             f"👤 <b>Ученик:</b> {user.full_name} (<code>{user.email}</code>)\n\n"
             "Нажмите кнопку <b>«Оплатить на сайте ЮKassa»</b> ниже, чтобы безопасно совершить платёж.\n"
@@ -575,7 +575,7 @@ async def grant_successful_access(
         return
 
     tariff = await get_tariff_by_id(order.tariff_id) if order else None
-    tariff_title = tariff.title if tariff else "Курс"
+    tariff_title = html.escape(tariff.title) if tariff else "Курс"
 
     # Генерация персональной ссылки на канал
     invite_link = config.CHANNEL_INVITE_LINK

@@ -257,6 +257,16 @@ async def update_tariff_description(tariff_code: str, new_description: str) -> O
     return await _update_tariff_fields(tariff_code, description=cleaned)
 
 
+async def update_tariff_title(tariff_code: str, new_title: str) -> Optional[CourseTariff]:
+    """Обновить название тарифа (кроме тестового тарифа)."""
+    if tariff_code == "test_1rub":
+        raise ValueError("Нельзя изменять название тестового тарифа.")
+    cleaned = new_title.strip()
+    if not cleaned:
+        raise ValueError("Название тарифа не может быть пустым.")
+    return await _update_tariff_fields(tariff_code, title=cleaned)
+
+
 
 async def create_order(user_id: int, tariff_id: int, amount: int) -> Order:
     """Создать новый заказ со статусом pending."""

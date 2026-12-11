@@ -20,6 +20,7 @@ from bot.database.db import (
     get_tariff_by_id,
     update_tariff_description,
     update_tariff_price,
+    update_tariff_title,
     user_has_paid_order,
     get_user_by_tg_id,
 )
@@ -242,6 +243,8 @@ async def back_to_admin_panel(callback: CallbackQuery, state: FSMContext):
 
 MIN_COURSE_PRICE_RUB = 1
 MAX_COURSE_PRICE_RUB = 1_000_000
+MIN_TITLE_LEN = 3
+MAX_TITLE_LEN = 100
 MIN_DESCRIPTION_LEN = 5
 MAX_DESCRIPTION_LEN = 1000
 
@@ -283,6 +286,7 @@ async def _validate_admin_text_input(message: Message, state: FSMContext, prompt
     return text
 
 
+@router.message(AdminTariffStates.waiting_for_title, Command("cancel"))
 @router.message(AdminTariffStates.waiting_for_price, Command("cancel"))
 @router.message(AdminTariffStates.waiting_for_description, Command("cancel"))
 @router.message(AdminUserManageStates.waiting_for_user_query, Command("cancel"))
@@ -365,6 +369,89 @@ async def process_edit_course_price(message: Message, state: FSMContext):
     )
 
 
+async def _handle_tariff_text_update(
+    message: Message,
+    state: FSMContext,
+    prompt_label: str,
+    length_label: str,
+    min_len: int,
+    max_len: int,
+    updater,
+    success_title: str,
+) -> None:
+    """Общий обработчик валидации и сохранения текстового поля тарифа (название/описание)."""
+    text = await _validate_admin_text_input(message, state, prompt_label)
+    if text is None:
+        return
+
+    if len(text) < min_len or len(text) > max_len:
+        await message.answer(
+            f"❌ Длина {length_label} должна быть от <b>{min_len}</b> до <b>{max_len}</b> символов "
+            f"(сейчас: {len(text)}).",
+            reply_markup=get_cancel_search_user_keyboard(),
+            parse_mode="HTML",
+        )
+        return
+
+    data = await state.get_data()
+    tariff_code = data.get("tariff_code", "autumn_channel")
+    updated = await updater(tariff_code, text)
+    await state.clear()
+
+    if not updated:
+        await message.answer("❌ Не удалось найти тариф для обновления.", reply_markup=get_admin_panel_keyboard())
+        return
+
+    await message.answer(
+        f"✅ <b>{success_title}</b>\n\n"
+        f"• <b>Название:</b> {html.escape(updated.title)}\n"
+        f"• <b>Описание:</b>\n<blockquote>{html.escape(updated.description or '')}</blockquote>\n"
+        f"💰 <b>Стоимость:</b> {updated.price_rub} ₽",
+        reply_markup=get_admin_panel_keyboard(),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "admin_edit_title")
+async def start_edit_course_title(callback: CallbackQuery, state: FSMContext):
+    """Запросить у администратора новое название основного тарифа."""
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔️ Доступ запрещен.", show_alert=True)
+        return
+
+    main_tariff = await get_main_course_tariff()
+    if not main_tariff:
+        await callback.answer("Основной тариф не найден в базе.", show_alert=True)
+        return
+
+    await callback.answer()
+    await state.set_state(AdminTariffStates.waiting_for_title)
+    await state.update_data(tariff_code=main_tariff.code)
+
+    text = (
+        "✏️ <b>Изменение названия тарифа</b>\n\n"
+        f"• <b>Текущее название:</b> <b>{html.escape(main_tariff.title)}</b>\n\n"
+        f"Отправьте новое название (от {MIN_TITLE_LEN} до {MAX_TITLE_LEN} символов).\n"
+        "<i>Оно отображается в карточке курса, в счёте ЮKassa и в отчётах.</i>"
+    )
+    await callback.message.answer(text, reply_markup=get_cancel_search_user_keyboard(), parse_mode="HTML")
+
+
+@router.message(AdminTariffStates.waiting_for_title, ~F.text.startswith("/"))
+async def process_edit_course_title(message: Message, state: FSMContext):
+    """Сохранить новое название тарифа."""
+    await _handle_tariff_text_update(
+        message=message,
+        state=state,
+        prompt_label="новое название тарифа",
+        length_label="названия",
+        min_len=MIN_TITLE_LEN,
+        max_len=MAX_TITLE_LEN,
+        updater=update_tariff_title,
+        success_title="Название тарифа обновлено!",
+    )
+
+
 @router.callback_query(F.data == "admin_edit_description")
 async def start_edit_course_description(callback: CallbackQuery, state: FSMContext):
     """Запросить у администратора новое описание основного курса."""
@@ -394,34 +481,15 @@ async def start_edit_course_description(callback: CallbackQuery, state: FSMConte
 @router.message(AdminTariffStates.waiting_for_description, ~F.text.startswith("/"))
 async def process_edit_course_description(message: Message, state: FSMContext):
     """Сохранить новое описание курса."""
-    text = await _validate_admin_text_input(message, state, "новый текст описания")
-    if text is None:
-        return
-
-    if len(text) < MIN_DESCRIPTION_LEN or len(text) > MAX_DESCRIPTION_LEN:
-        await message.answer(
-            f"❌ Длина описания должна быть от <b>{MIN_DESCRIPTION_LEN}</b> до <b>{MAX_DESCRIPTION_LEN}</b> символов "
-            f"(сейчас: {len(text)}).",
-            reply_markup=get_cancel_search_user_keyboard(),
-            parse_mode="HTML",
-        )
-        return
-
-    data = await state.get_data()
-    tariff_code = data.get("tariff_code", "autumn_channel")
-    updated = await update_tariff_description(tariff_code, text)
-    await state.clear()
-
-    if not updated:
-        await message.answer("❌ Не удалось найти тариф для обновления.", reply_markup=get_admin_panel_keyboard())
-        return
-
-    await message.answer(
-        "✅ <b>Описание курса обновлено!</b>\n\n"
-        f"<blockquote>{html.escape(updated.description)}</blockquote>\n"
-        f"💰 <b>Текущая стоимость:</b> {updated.price_rub} ₽",
-        reply_markup=get_admin_panel_keyboard(),
-        parse_mode="HTML",
+    await _handle_tariff_text_update(
+        message=message,
+        state=state,
+        prompt_label="новый текст описания",
+        length_label="описания",
+        min_len=MIN_DESCRIPTION_LEN,
+        max_len=MAX_DESCRIPTION_LEN,
+        updater=update_tariff_description,
+        success_title="Описание курса обновлено!",
     )
 
 
@@ -440,7 +508,7 @@ async def render_user_profile_card(user) -> tuple[str, bool]:
         for o in orders[:4]:
             created_str = o["created_at"].strftime("%d.%m.%Y %H:%M") if o["created_at"] else "—"
             status_icon = "🟢" if o["status"] == "paid" else ("🔴" if o["status"] == "revoked" else "⚪️")
-            orders_text += f"• {status_icon} {o['tariff_title']} — {o['amount']} ₽ ({o['status']}, {created_str})\n"
+            orders_text += f"• {status_icon} {html.escape(o['tariff_title'])} — {o['amount']} ₽ ({o['status']}, {created_str})\n"
     else:
         orders_text = "\n📦 Заказов пока нет.\n"
 
@@ -597,8 +665,8 @@ async def execute_manual_grant(callback: CallbackQuery, bot: Bot):
     from bot.keyboards.reply import get_main_menu_keyboard
 
     student_text = (
-        f"🎉 <b>Здравствуйте, {user.full_name or 'дорогой ученик'}!</b>\n\n"
-        f"Администратор активировал ваш доступ к онлайн-курсу по тарифу <b>«{tariff.title}»</b>!\n\n"
+        f"🎉 <b>Здравствуйте, {html.escape(user.full_name or 'дорогой ученик')}!</b>\n\n"
+        f"Администратор активировал ваш доступ к онлайн-курсу по тарифу <b>«{html.escape(tariff.title)}»</b>!\n\n"
         "Добро пожаловать в нашу команду! Для входа в закрытый канал и чат курса перейдите по ссылке ниже 👇"
     )
     student_notified = False
@@ -628,8 +696,8 @@ async def execute_manual_grant(callback: CallbackQuery, bot: Bot):
     )
     result_msg = (
         f"✅ <b>Доступ успешно активирован!</b>\n"
-        f"• Тариф: <b>{tariff.title}</b>\n"
-        f"• Ученик: <b>{user.full_name or user.telegram_id}</b>\n"
+        f"• Тариф: <b>{html.escape(tariff.title)}</b>\n"
+        f"• Ученик: <b>{html.escape(user.full_name or str(user.telegram_id))}</b>\n"
         f"• Ссылка на канал: {invite_link}\n"
         f"{notify_info}\n\n"
         f"{card_text}"

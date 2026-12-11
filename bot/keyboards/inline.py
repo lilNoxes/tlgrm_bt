@@ -96,6 +96,7 @@ def get_admin_panel_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="📊 Обновить статистику", callback_data="admin_refresh_stats")],
+            [InlineKeyboardButton(text="✏️ Изменить название", callback_data="admin_edit_title")],
             [
                 InlineKeyboardButton(text="💰 Изменить цену", callback_data="admin_edit_price"),
                 InlineKeyboardButton(text="📝 Изменить описание", callback_data="admin_edit_description"),
